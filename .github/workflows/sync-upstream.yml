@@ -6,10 +6,14 @@ name: Sync upstream (Codeberg)
 # case) the merge is a fast-forward.
 #
 # Triggers:
-#   - schedule:   every 6 hours
-#   - workflow_dispatch: manual run from the Actions tab
-#   - repository_dispatch: external webhook (e.g. a Codeberg-side action
-#     or a `gh api` call) that asks for an immediate sync
+#   - schedule:           every 6 hours
+#   - workflow_dispatch:  manual run from the Actions tab
+#   - repository_dispatch: external webhook (e.g. ops/sync/radiance-sync-watch.timer
+#                          on the always-on host) asking for an immediate sync
+#
+# After merging, the mirror notice (docs/MIRROR_NOTICE.md) is re-applied to
+# the top of README.md, because upstream owns README.md content but the
+# attribution banner is a local addition that must survive every sync.
 
 on:
   schedule:
@@ -31,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -46,26 +50,45 @@ jobs:
         run: |
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Upstream main is already contained in HEAD; nothing to do."
+            echo "upstream/main is already contained in HEAD; nothing to merge."
             exit 0
           fi
           if git merge --ff-only upstream/main; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "Fast-forwarded to upstream/main."
           else
-            git merge --no-edit upstream/main \
-              -m "chore(sync): merge upstream/main from Codeberg"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Merged upstream/main (non fast-forward)."
+            if ! git merge --no-edit upstream/main \
+                 -m "chore(sync): merge upstream/main from Codeberg"; then
+              conflicts="$(git diff --name-only --diff-filter=U)"
+              if [ "$conflicts" = "README.md" ]; then
+                echo "README.md conflicted; taking upstream's README."
+                git checkout --theirs README.md
+                git add README.md
+                git commit --no-edit
+              else
+                echo "merge conflict in: $conflicts" >&2
+                git merge --abort || true
+                exit 1
+              fi
+            fi
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Re-apply the mirror notice
+        run: |
+          bash scripts/mirror-notice.sh
+          if ! git diff --quiet; then
+            git add README.md
+            git commit -m "docs: re-apply mirror notice after upstream sync"
           fi
 
       - name: Push updated main
         if: steps.merge.outputs.changed == 'true'
-        run: git push origin HEAD:main
+        run: |
+          git push origin HEAD:main
 
       - name: Summarize
         if: always()
         run: |
-          echo "HEAD: $(git rev-parse HEAD)"
+          echo "HEAD:         $(git rev-parse HEAD)"
           echo "upstream/main: $(git rev-parse upstream/main)"
           git log --oneline -1 HEAD

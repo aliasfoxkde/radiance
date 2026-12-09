@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch the Radiance Codeberg upstream and trigger a GitHub sync
+Documentation=https://github.com/aliasfoxkde/radiance
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/nas/Temp/repos/radiance
+ExecStart=/nas/Temp/repos/radiance/scripts/watch-upstream.sh
+Environment=UPSTREAM_URL=https://codeberg.org/StillDeadcode/radiance.git
+Environment=UPSTREAM_BRANCH=main
+Environment=GITHUB_REPO=aliasfoxkde/radiance
+Environment=WORKFLOW_FILE=sync-upstream.yml
+TimeoutStartSec=300
