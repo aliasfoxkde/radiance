@@ -56,7 +56,7 @@ else
        -m "chore(sync): merge upstream/$UPSTREAM_BRANCH from Codeberg"; then
     # A mirror follows upstream: resolve every conflicted path with
     # upstream's content so the sync always completes.
-    bash scripts/resolve-merge.sh
+    bash scripts/resolve-merge.sh "upstream/$UPSTREAM_BRANCH"
     git commit --no-edit
   fi
 fi
