@@ -59,6 +59,20 @@ if git merge-base --is-ancestor "$UPSTREAM_SHA" "$MIRROR_SHA"; then
 fi
 
 BEHIND="$(git rev-list --count "$MIRROR_SHA..$UPSTREAM_SHA")"
+
+# Only dispatch once per distinct upstream commit. Without this the timer
+# re-dispatches every tick while a sync is outstanding, flooding the
+# Actions history with one run per interval. The scheduled workflow still
+# retries every 6 hours if the first dispatch did not land.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/radiance-sync"
+STATE_FILE="$STATE_DIR/last-dispatched-sha"
+mkdir -p "$STATE_DIR"
+
+if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$UPSTREAM_SHA" ]; then
+  log "upstream $UPSTREAM_SHA is $BEHIND commit(s) ahead of the mirror; already dispatched this upstream commit, not dispatching again"
+  exit 0
+fi
+
 log "upstream $UPSTREAM_SHA is $BEHIND commit(s) ahead of the mirror ($MIRROR_SHA); dispatching sync"
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -66,6 +80,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-gh workflow run "$WORKFLOW_FILE" --repo "$GITHUB_REPO" \
-  --ref main
-log "dispatched workflow $WORKFLOW_FILE on $GITHUB_REPO"
+if gh workflow run "$WORKFLOW_FILE" --repo "$GITHUB_REPO" --ref main; then
+  # Record only after a successful dispatch, so a failed dispatch is
+  # retried on the next tick instead of being suppressed.
+  echo "$UPSTREAM_SHA" > "$STATE_FILE"
+  log "dispatched workflow $WORKFLOW_FILE on $GITHUB_REPO"
+else
+  log "failed to dispatch the workflow; will retry on the next tick" >&2
+  exit 1
+fi
