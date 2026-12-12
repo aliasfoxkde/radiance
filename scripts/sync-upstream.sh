@@ -54,17 +54,10 @@ if git merge --ff-only "upstream/$UPSTREAM_BRANCH"; then
 else
   if ! git merge --no-edit "upstream/$UPSTREAM_BRANCH" \
        -m "chore(sync): merge upstream/$UPSTREAM_BRANCH from Codeberg"; then
-    conflicts="$(git diff --name-only --diff-filter=U)"
-    if [ "$conflicts" = "README.md" ]; then
-      echo "README.md conflicted; taking upstream's README and re-applying the notice"
-      git checkout --theirs README.md
-      git add README.md
-      git commit --no-edit
-    else
-      echo "merge conflict in: $conflicts" >&2
-      echo "abort the merge with 'git merge --abort' and resolve manually." >&2
-      exit 1
-    fi
+    # A mirror follows upstream: resolve every conflicted path with
+    # upstream's content so the sync always completes.
+    bash scripts/resolve-merge.sh
+    git commit --no-edit
   fi
 fi
 

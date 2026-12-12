@@ -65,24 +65,11 @@ jobs:
           else
             if ! git merge --no-edit upstream/main \
                  -m "chore(sync): merge upstream/main from Codeberg"; then
-              conflicts="$(git diff --name-only --diff-filter=U)"
-              if [ -n "$conflicts" ] && [ "$conflicts" = "README.md" ]; then
-                echo "README.md conflicted; taking upstream's README."
-                git checkout --theirs README.md
-                git add README.md
-                git commit --no-edit
-              elif [ -z "$conflicts" ]; then
-                # The merge failed without leaving conflicts (e.g. a bad
-                # identity or an unrelated-history rejection). Report the
-                # real reason instead of claiming a conflict.
-                echo "merge failed without conflicts; aborting." >&2
-                git merge --abort || true
-                exit 1
-              else
-                echo "merge conflict in: $conflicts" >&2
-                git merge --abort || true
-                exit 1
-              fi
+              # A mirror follows upstream: resolve every conflicted path with
+              # upstream's content so the sync always completes and the
+              # mirror can never wedge on a conflict it cannot clear.
+              bash scripts/resolve-merge.sh
+              git commit --no-edit
             fi
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
