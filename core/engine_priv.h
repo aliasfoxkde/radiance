@@ -90,6 +90,16 @@ struct Engine::Rank {
     float*    score_host = nullptr;
     int64_t   score_rows_cap = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
+    /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
+     * sampler so GPU ranks dispatch to libgeneric and host ranks to libref with zero sync.
+     * Double-buffered pinned staging avoids races with issue_ahead. */
+    rad_op    op_think_exit_bias = 0;
+    rad_buf   buf_te_cols = 0;
+    rad_buf   buf_te_boosts = 0;
+    int32_t*  te_cols_stage[2] = {};
+    float*    te_boosts_stage[2] = {};
+    int       te_stage_wr = 0;
+    int64_t   te_rows_cap = 0;
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same
      * values from the same sampled ids. */
@@ -135,27 +145,47 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
 /* Multi-engine TP>=2 step serialization (engine.cpp): two TP>=2 engines sharing GPUs can deadlock
  * in an AB-BA CU-occupancy cycle when both enter cross-GPU spin-wait all-reduce kernels on opposite
  * cards simultaneously. Active only while two or more unparked TP>=2 engines share a card. */
+struct CardGate;
 void tp_gate_add(const std::vector<int>& cards);
 void tp_gate_remove(const std::vector<int>& cards);
 bool tp_gate_contended(const std::vector<int>& cards);
+bool tp_step_lock_held();
 struct TpGateActive {
     std::vector<int> cards;
     explicit TpGateActive(std::vector<int> c) : cards(std::move(c)) { tp_gate_add(cards); }
     ~TpGateActive() { tp_gate_remove(cards); }
 };
 struct TpStepLock {
-    std::vector<std::unique_lock<std::mutex>> locks;
+    std::vector<CardGate*> gates;
+    bool exclusive = false;
     TpStepLock(const std::vector<int>& cards, bool acquire);
+    TpStepLock(const TpStepLock&) = delete;
+    TpStepLock& operator=(const TpStepLock&) = delete;
+    ~TpStepLock();
 };
-/* Pause active TP>=2 steps on `cards` around KFD page-table remaps (park/unpark vmem_swap,
- * vmem_decommit, dev_settle_maps) so KFD never sends UNMAP_QUEUES to MES while a cross-GPU
- * spin-wait all-reduce kernel is executing on those cards. No-op when no TP>=2 engine is active
- * on `cards`. */
+/* Pause active GPU steps (both TP=1 and TP>=2) on `cards` around KFD page-table remaps and
+ * VMem/pool unmaps (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, engine bring-up /
+ * teardown, live promotion, flex unback) so KFD never sends REMOVE_QUEUE/UNMAP_QUEUES to MES
+ * while GPU kernels are actively executing on those cards (which can trigger MES(0) REMOVE_QUEUE
+ * timeouts and GPU hangs on gfx1201, or AB-BA deadlocks on TP>=2 all-reduce). Writer-preferring
+ * so continuous TP=1 traffic cannot starve VMem remaps. No-op when no engine is active on `cards`. */
 struct TpCardPause {
     std::vector<int> cards;
-    std::vector<std::unique_lock<std::mutex>> locks;
+    std::vector<CardGate*> gates;
     explicit TpCardPause(const std::vector<int>& c);
+    TpCardPause(const TpCardPause&) = delete;
+    TpCardPause& operator=(const TpCardPause&) = delete;
     ~TpCardPause();
 };
+
+struct GenSampling;
+/* Shared bring-up and runtime helpers used across engine*.cpp. */
+int sync_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev);
+int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit);
+int     declare_ring_windows(KVManager& kv, const Program& prog);
+std::string request_overrides(const Config& c);
+SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
+                                         const Config& cfg, GenSampling* stated = nullptr,
+                                         std::string* source = nullptr);
 
 }  /* namespace rad */

@@ -500,7 +500,10 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("min_p is outside [0,1]", RAD_E_INVAL);
     if (!(sp.typical_p > 0.0f && sp.typical_p <= 1.0f))
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
-    if (!(sp.temp >= 0.0f))                 return refuse("temperature must be >= 0", RAD_E_INVAL);
+    if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
+        return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
+        return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
         return refuse("xtc_probability is outside [0,1]", RAD_E_INVAL);
     if (!(sp.xtc_threshold >= 0.0f && sp.xtc_threshold <= 1.0f))
@@ -511,12 +514,19 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                    "width of " + std::to_string(cfg_.max_candidates) + " tokens";
         return RAD_E_INVAL;
     }
-    /* The penalty divides a positive logit by rep_penalty, so 0 would make it infinite. */
-    if (penalties_on(sp) && !(sp.rep_penalty > 0.0f))
-        return refuse("rep_penalty must be > 0", RAD_E_INVAL);
+    /* The penalty divides a positive logit by rep_penalty, so 0 or subnormal would make it infinite. */
+    if (penalties_on(sp) && (!(sp.rep_penalty >= 1e-6f && sp.rep_penalty <= 1e6f) ||
+                             !std::isfinite(sp.rep_penalty)))
+        return refuse("rep_penalty must be finite and in [1e-6, 1e6]", RAD_E_INVAL);
     /* The DRY kernels read an allowed length below 1 as 2; refused rather than rewritten. */
-    if (dry_on(sp) && sp.dry_allowed_length < 1)
-        return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    if (dry_on(sp)) {
+        if (!std::isfinite(sp.dry_multiplier) || !std::isfinite(sp.dry_base) ||
+            !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
+            return refuse("dry_multiplier and dry_base must be finite (dry_base in [1, 1e6])",
+                          RAD_E_INVAL);
+        if (sp.dry_allowed_length < 1)
+            return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    }
     /* The n-gram ban: an n-gram shorter than 2 is a single-token ban, which the reference defines
      * (an empty prefix) and this chain implements, so 1 is accepted. A negative n or window has no
      * meaning; window 0 is the whole staged history. */
@@ -570,7 +580,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
     if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
-                                 sp.thinking_budget >= 0, op_mask_, "sample_mask");
+                                 sp.thinking_budget >= 0 || !sp.suppress_tokens.empty(),
+                                 op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
         if (why) *why = std::string("no kernel resolved for '") + missing + "'";
@@ -639,6 +650,9 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     }
 
     st.think.start(sp.reasoning);
+    st.gate = st.grammar && sp.grammar_lazy && sp.grammar_after_reasoning && sp.reasoning.known();
+    st.span = sp.reasoning;
+    st.gthink.start(sp.reasoning);
     seqs_[req_id] = std::move(st);
     return RAD_OK;
 }
@@ -652,10 +666,21 @@ std::vector<uint64_t> Sampler::take_failed() {
     return v;
 }
 
+/* Whether `token`, read after `c`, is reasoning a gated lazy grammar does not see: inside the
+ * block, its opener or its close. Advances `c`. */
+static bool reasoning_token(ReasoningCount& c, const ReasoningSpan& s, int32_t token) {
+    const bool before = c.inside();
+    c.push(s, token);
+    return before || c.inside();
+}
+
 int Sampler::accept_token(uint64_t req_id, int32_t token) {
     auto it = seqs_.find(req_id);
     if (it == seqs_.end()) return RAD_OK;      /* no grammar, nothing to advance */
     if (!it->second.grammar) return RAD_OK;
+    SeqState& sq = it->second;
+    if (sq.gate && reasoning_token(sq.gthink, sq.span, token) && !sq.grammar->constrains())
+        return RAD_OK;
     /* Timed at Debug, like build_step: runs once per accepted token per rank on the step thread,
      * so it is wall time on every constrained token. */
     if ((int)log_level() < (int)Log::Debug) return it->second.grammar->accept_token(token);
@@ -797,6 +822,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const bool walk_tree = gr && n_pos > 1 && tpar;
         if (walk) gr->push_state();
         bool dead = false;
+        ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
@@ -814,7 +840,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         }
         const ReasoningCount think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
-         * (abi/rad_mtp_block.h); each carries the block's length in `blk` so the verify's round-1
+         * (abi/rad_spechub.h); each carries the block's length in `blk` so the verify's round-1
          * row decides them together. */
         int64_t blk_row0 = -1;
         int     blk_len = 0;
@@ -834,14 +860,24 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             } else {
                 for (; dk < k; ++dk) anc[dk] = r->draft[dk];
             }
-            if (walk && k > 0 && !dead && gr->accept_token(r->draft[k - 1]) < 0) dead = true;
+            /* A gated lazy grammar is offered the drafts as accept_token offers tokens: none of
+             * the reasoning, while it waits for its trigger. */
+            if (walk && k > 0 && !dead &&
+                !(st->gate && reasoning_token(gwalk, st->span, r->draft[k - 1]) &&
+                  !gr->constrains()) &&
+                gr->accept_token(r->draft[k - 1]) < 0)
+                dead = true;
             bool row_dead = false;   /* a tree row whose path the grammar refuses */
             bool pushed   = false;
             if (walk_tree && dk > 0) {
                 RAD_TRY(gr->push_state());
                 pushed = true;
-                for (int32_t t = 0; t < dk && !row_dead; ++t)
+                ReasoningCount gk = st->gthink;
+                for (int32_t t = 0; t < dk && !row_dead; ++t) {
+                    if (st->gate && reasoning_token(gk, st->span, anc[t]) && !gr->constrains())
+                        continue;
                     row_dead = gr->accept_token(anc[t]) < 0;
+                }
             }
             if (bounded && tpar) {
                 think = think0;
@@ -867,10 +903,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
                 const auto sit = seqs_.find(r->id);
-                /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
-                 * it binds a state, so each is the target's plain draw. */
+                /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
+                 * not drawn from the head's law: no row of it binds a state, so each is the
+                 * target's plain draw. */
                 if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    k + 1 < n_pos && k < sit->second.couple_n) {
+                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
                     const RadMtpCoupleState& c = sit->second.couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */

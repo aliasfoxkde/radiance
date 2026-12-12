@@ -658,7 +658,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
                 "and 4, none at 8", &Config::tp_wire_exact, "wht6", "exact", "exact"),
         opt_int("--tp-wire-min-kb", "N", "smallest all-reduce, in KiB, the lossy wire is used for",
-                &Config::tp_wire_min_kb, 0, INT64_MAX),
+                &Config::tp_wire_min_kb, 0, INT64_MAX / 1024),
         opt_custom("--shard-trunk", "MODE",
                 "auto (default) | on | off -- shard replicated shared expert\n"
                 "across ranks (auto weighs bytes saved vs collectives; off when drafting)",
@@ -787,11 +787,11 @@ const std::vector<ConfigOpt>& config_opts() {
 
         opt_int_z("--gpu-memory-mib", "N",
                 "VRAM claimed on every card; the rest is left unclaimed.\n"
-                "Not with --gpu-headroom-mib", &Config::gpu_memory_mib, 1, INT64_MAX, "0 (use --gpu-headroom-mib)"),
+                "Not with --gpu-headroom-mib", &Config::gpu_memory_mib, 1, INT64_MAX / ((int64_t)1 << 20), "0 (use --gpu-headroom-mib)"),
         /* --gpu-headroom is accepted as an alias of --gpu-headroom-mib. */
         opt_int("--gpu-headroom-mib", "N",
                 "VRAM left unclaimed on every card (default 96).\n"
-                "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX, nullptr, "--gpu-headroom"),
+                "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
         opt_custom("--kv-cache-dtype", "T",
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
@@ -823,14 +823,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "pinned host tier for weights, in all: the ranks of a model\n"
                 "                                    pin equal shares of it (N / --tp each)",
                 [](const char* f, const char* v, Config* c, ParseCtx* ctx) {
-                    if (!parse_int(f, v, 0, INT64_MAX, &c->host_pool_mib)) return false;
+                    if (!parse_int(f, v, 0, INT64_MAX / ((int64_t)1 << 20), &c->host_pool_mib)) return false;
                     ctx->pool_all = true; return true;
                 },
                 [](const Config& c) { return num_s(c.host_pool_mib * std::max(c.tp, 1)); }),
         opt_int("--host-headroom-mib", "N",
                 "host RAM to leave free for the system when radiance\n"
                 "                                    pins its host memory at startup (default 4096)",
-                &Config::host_headroom_mib, 0, INT64_MAX),
+                &Config::host_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20)),
         opt_custom("--embedding-placement", "WHERE",
                 "ram (default) | vram: where the token embedding lives. ram\n"
                 "                                    pins it in host memory beside --host-pool-mib, read over the\n"
@@ -1106,6 +1106,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
                 "                                    or buffered (Linux page cache)",
                 &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
+        opt_int("--checkpoint-staging-slots", "N",
+                "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+                "                                    default 2); larger rings prevent dropped checkpoints under\n"
+                "                                    fast prefill or concurrent requests",
+                &Config::checkpoint_staging_slots, 2, 32),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",
@@ -1261,7 +1266,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_load, "on", "off", "off or on"),
         opt_int("--draft-depth-load-from", "N",
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
-                &Config::draft_depth_load_from, 2, 64),
+                &Config::draft_depth_load_from, 1, 64),
         opt_int("--draft-depth-load-min", "N",
                 "--draft-depth-load: rounds a load-aware step always runs (default 2)",
                 &Config::draft_depth_load_min, 1, 16),
@@ -1390,6 +1395,11 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_str("--override-chat-template", "PATH",
                 "a Jinja chat template file, used in place of the one the container carries",
                 &Config::override_chat_template, "none (the container's)"),
+        opt_str("--voice-dir", "PATH",
+                "a speech model's voice library: <name>.wav clips and a prompt_text file\n"
+                "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
+                "                                    clones it; GET /v1/audio/voices lists them",
+                &Config::voice_dir, "none"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",
@@ -1556,6 +1566,33 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (default 67108864). The media flags above default to what the container\n"
                 "                                    states, and do nothing for a model that takes no media",
                 &Config::max_source_pixels, 1, INT64_MAX, "67108864"),
+
+        opt_flag("--documents", "read PDF and text files sent as file parts (OpenAI's \"file\" and\n"
+                "                                    \"input_file\", Anthropic's \"document\"): each page becomes its text\n"
+                "                                    and, for a model that takes images, a picture of it. Needs rad-pdf",
+                &Config::documents),
+        opt_str_enum("--document-layers", "MODE",
+                "both (default): each page's picture and text. image: the picture alone.\n"
+                "                                    text: the text alone (a model without vision always gets this)",
+                &Config::document_layers, { "both", "image", "text" }, "both, image or text"),
+        opt_str_enum("--document-text-order", "ORDER",
+                "layout (default): a page's text line by line down the page, columns of prose one at a\n"
+                "                                    time; a table drawn a column at a time keeps its rows. stream: in\n"
+                "                                    the order the page draws it",
+                &Config::document_text_order, { "layout", "stream" }, "layout or stream"),
+        opt_int("--document-max-pages", "N", "the most pages a request's files may have together (default 100)",
+                &Config::document_max_pages, 1, 100000),
+        opt_int("--document-max-mib", "N", "the largest file, decoded (default 50)",
+                &Config::document_max_mib, 1, (int64_t)1 << 20),
+        opt_int("--document-page-tokens", "N",
+                "the image tokens a page's picture may cost at `detail: auto` (default 1568;\n"
+                "                                    low is 512, high twice N)",
+                &Config::document_page_tokens, 64, 65536),
+        opt_int_s("--document-timeout", "S", "seconds to read one PDF before giving up on it (default 60)",
+                &Config::document_timeout_s, 1, 3600),
+        opt_int("--document-cache-mib", "N",
+                "read files kept for the next turn, which sends them again (default 512; 0 off)",
+                &Config::document_cache_mib, 0, (int64_t)1 << 20),
 
         opt_str("--kld-record", "DIR",
                 "instead of serving, run --kld-corpus through prefill and write this\n"

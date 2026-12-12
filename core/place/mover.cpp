@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <queue>
@@ -112,6 +113,14 @@ Mover::~Mover() {
      * (detach_compute); a mover still attached here drains it now without destroying it. */
     move_segs_.clear();
     move_recs_.clear();
+    if (stage_stream_) {
+        const int sr = rad_stream_sync(stage_stream_);
+        rad_stream_destroy(stage_stream_);
+        stage_stream_ = nullptr;
+        if (sr < 0)
+            fatal("mover: refusing to free its memory after its staging copies did not drain (%s)",
+                  rad_dev_last_error());
+    }
     if (mover_) {
         int rc = dma_wait_on_stream();
         if (const int sr = rad_stream_sync(mover_); rc >= 0) rc = sr;
@@ -519,20 +528,31 @@ int Mover::bind_compute_stream(RadStream s, int device) {
         if (cp.pool_base && !rad_dev_device_ptr(cp.pool_base)) dma_addrs_ok = false;
     }
     if (device >= 0 && rad_xp_supported(device) != 0 && dma_addrs_ok) {
+        const char* no_stage = std::getenv("RADIANCE_NO_STAGER_STREAM");
+        const bool want_stage = !(no_stage && no_stage[0] == '1' && !no_stage[1]);
+        const bool had_stage = stage_stream_ != nullptr;
         if (mover_ != s) {
-            if (mover_) {
-                RAD_TRY(rad_stream_sync(mover_));
-                rad_stream_destroy(mover_);
+            if (mover_ && !mover_shared_) {
+                if (want_stage && !stage_stream_) {
+                    stage_stream_ = mover_;
+                } else {
+                    RAD_TRY(rad_stream_sync(mover_));
+                    rad_stream_destroy(mover_);
+                }
             }
             mover_ = s;
             mover_shared_ = true;
         }
+        if (want_stage && !stage_stream_)
+            RAD_TRY(rad_stream_create(&stage_stream_, /*high_priority=*/0));
         /* Not RAD_EVENT_LOCAL: its record releases at system scope to flush L2 before DMA reads. */
         if (!wb_) RAD_TRY(rad_event_create_as(&wb_, 0));
         if (!mover_dma_) {
             mover_dma_ = true;
             RAD_INFO("mover: stage and swap copies use the DMA queue");
         }
+        if (stage_stream_ && !had_stage)
+            RAD_INFO("mover: bulk prefill/file staging keeps its own stream");
     }
     return RAD_OK;
 }
@@ -695,9 +715,12 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
     } else if (us.tier == Tier::SSD) {
         /* A blocking host read inside the dispatch, counted in ssd_reads. */
         if (!file_.ok() || !stage_) return RAD_E_STATE;
-        /* The ring has wrapped: the copies out of its slots may still be queued on the mover's
-         * stream, and the pread below would overwrite a source they have not read yet. */
-        if (stage_next_ == 0 && stats_.ssd_reads > 0) RAD_TRY(rad_stream_sync(mover_));
+        /* The ring has wrapped: the copies out of its slots may still be queued on the mover or
+         * staging stream, and the pread below would overwrite a source they have not read yet. */
+        if (stage_next_ == 0 && stats_.ssd_reads > 0) {
+            if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
+            RAD_TRY(rad_stream_sync(mover_));
+        }
         char* stage = (char*)stage_ + (int64_t)stage_next_ * stage_stride_;
         stage_next_ = (stage_next_ + 1) % std::max(1, cfg_.stage_slots);
         /* Weight by weight, each to its own offset in the unit. A container entry holds a
@@ -757,12 +780,12 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
         /* Now, not at the next flush: the slot is published below, and the run phase waits on
          * the event from then on. A file-tier source stays on the stream: the ring's reuse
          * check above syncs the stream, which does not wait for the engine. */
-        dev_page_invalidate(dst, us.bytes);
+        note_write(dst, us.bytes);
         const RadCopySeg seg{ src, dst, us.bytes };
         RAD_TRY(dma_copy(&seg, &rec, 1));
     } else {
         RAD_TRY(rad_event_wait(mover_, gate_));
-        dev_page_invalidate(dst, us.bytes);
+        note_write(dst, us.bytes);
         RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
         RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
     }
@@ -837,7 +860,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         ++taken;
     }
     if (taken == 0) return RAD_OK;
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    const RadStream xs = transfer_stream();
+    if (after) RAD_TRY(rad_event_wait(xs, after));
     stage_segs_.clear();
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
@@ -851,8 +875,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
     RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
-                                  mover_));
-    RAD_TRY(rad_event_record(done, mover_));
+                                  xs));
+    RAD_TRY(rad_event_record(done, xs));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
         const MoveUnit& mu = plan_->units[(size_t)p.u];
@@ -904,10 +928,11 @@ int Mover::stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, Rad
     const void* src = nullptr;
     RAD_TRY(resolve_stage_source(unit, &src));
 
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
-    dev_page_invalidate(dst, us.bytes);
-    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
-    RAD_TRY(rad_event_record(done, mover_));
+    const RadStream xs = transfer_stream();
+    if (after) RAD_TRY(rad_event_wait(xs, after));
+    note_write(dst, us.bytes);
+    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, xs));
+    RAD_TRY(rad_event_record(done, xs));
     stats_.h2d_bytes += (uint64_t)us.bytes;
     stats_.staged_bytes += (uint64_t)us.bytes;
     ++stats_.staged_units;
@@ -1040,6 +1065,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     if (!plan_ || !dst || !rd || !done) return RAD_E_INVAL;
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
 
+    const RadStream xs = transfer_stream();
+
     /* The layout in `dst`, unit by unit in the order given after what earlier calls for the
      * layer packed, and every weight's extent. */
     fext_.clear();
@@ -1055,7 +1082,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     bool out_dirty = false;
     auto flush_out = [&]() -> int {
         if (out_w >= 0 && out_dirty) {
-            RAD_TRY(rad_event_record(win_ev_[(size_t)out_w], mover_));
+            RAD_TRY(rad_event_record(win_ev_[(size_t)out_w], xs));
             win_rec_[(size_t)out_w] = 1;
         }
         out_w = -1;
@@ -1064,13 +1091,12 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         return RAD_OK;
     };
     auto rollback = [&](int rc) -> int {
-        if (out_w >= 0 && out_dirty) {
-            (void)rad_event_record(win_ev_[(size_t)out_w], mover_);
-            win_rec_[(size_t)out_w] = 1;
-            out_w = -1;
-            out_used = 0;
-            out_dirty = false;
-        }
+        /* Wait for any already-queued DMA copies on the staging stream to land before returning
+         * their destination slab/pool slots to the free lists or tearing down staging windows. */
+        if (xs) (void)rad_stream_sync(xs);
+        out_w = -1;
+        out_used = 0;
+        out_dirty = false;
         frel_.clear();
         for (int32_t rec : frec_) {
             Move& m = moves_[(size_t)rec];
@@ -1103,6 +1129,9 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             m.clear();
         }
         frec_.clear();
+        /* Undo residency publications made for staged/skipped units before truncating rd. */
+        for (size_t k = staged0; k < rd->staged.size(); ++k) republish(rd->staged[k]);
+        for (size_t k = skipped0; k < rd->skipped.size(); ++k) republish(rd->skipped[k]);
         rd->staged.resize(staged0);
         rd->skipped.resize(skipped0);
         rd->promoted.resize(promoted0);
@@ -1336,7 +1365,10 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         else       stats_.ssd_staging_bytes += (uint64_t)e.bytes;
     }
 
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    if (after) {
+        const int rc = rad_event_wait(xs, after);
+        if (rc < 0) return rollback(rc);
+    }
 
     const int64_t A = DirectFile::alignment();
     const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
@@ -1427,8 +1459,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         touched.clear();
         for (const Cp& c : cps) {
             if (c.relaid < 0) {
-                dev_page_invalidate(c.dst, c.bytes);
-                const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_);
+                note_write(c.dst, c.bytes);
+                const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, xs);
                 if (rc < 0) return rollback(rc);
                 raw_dma = true;
                 continue;
@@ -1471,24 +1503,24 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             out_used = std::min(W, align_up(out_used + rj.stored_bytes, (int64_t)64));
             for (int m = 0; m < rj.n_sel; ++m) rj.win_ptr[m] = nullptr;
             std::vector<uint8_t>().swap(rj.buf);
-            dev_page_invalidate(rj.dst, rj.stored_bytes);
-            if (const int rc = rad_memcpy_async(rj.dst, out_ptr, rj.stored_bytes, mover_); rc < 0)
+            note_write(rj.dst, rj.stored_bytes);
+            if (const int rc = rad_memcpy_async(rj.dst, out_ptr, rj.stored_bytes, xs); rc < 0)
                 return rollback(rc);
             out_dirty = true;
         }
         if (raw_dma) {
-            if (const int rc = rad_event_record(win_ev_[(size_t)w], mover_); rc < 0)
+            if (const int rc = rad_event_record(win_ev_[(size_t)w], xs); rc < 0)
                 return rollback(rc);
             win_rec_[(size_t)w] = 1;
         }
     }
     if (const int rc = flush_out(); rc < 0) return rollback(rc);
     frel_.clear();
-    if (const int rc = rad_event_record(done, mover_); rc < 0) return rollback(rc);
+    if (const int rc = rad_event_record(done, xs); rc < 0) return rollback(rc);
     /* The hot-cache admissions and deposits are copies like the staged units': their records
      * land behind them, so retire() finishes a move when its bytes are in its slot. */
     for (int32_t rec : frec_) {
-        if (const int rc = rad_event_record(moves_[(size_t)rec].ev, mover_); rc < 0)
+        if (const int rc = rad_event_record(moves_[(size_t)rec].ev, xs); rc < 0)
             return rollback(rc);
     }
     rd->copied = true;
@@ -2118,7 +2150,7 @@ int Mover::balance(HeatEngine* heat) {
                 const UnitState& us = unit_[(size_t)u];
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || !cp.is_flex(us.slab_slot)) continue;
                 if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot < 0) continue;
-                if (heat && heat->busy(u)) continue;
+                if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
             }
             /* The coldest first, and on a tie the lower unit, so the choice is the same every run. */
@@ -2144,9 +2176,9 @@ int Mover::balance(HeatEngine* heat) {
             for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
                 const UnitState& us = unit_[(size_t)u];
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || cp.is_flex(us.slab_slot)) continue;
-                if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot >= 0) continue;
+                if (us.tier != Tier::VRAM || us.site != Site::Device) continue;
                 if (!plan_->units[(size_t)u].movable && !unit_[(size_t)u].hot) continue;
-                if (heat && heat->busy(u)) continue;
+                if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 const float h = heat ? heat->heat(u) : 0.0f;
                 if (victim < 0 || h < coldest) { victim = u; coldest = h; }
             }
@@ -2166,7 +2198,7 @@ int Mover::balance(HeatEngine* heat) {
         RAD_TRY(fill(c, room, heat));
         if (room > 0) touched = true;
     }
-    if (!touched) return RAD_OK;
+    if (!touched) return flush_moves();
     count_flex();
     return flush_moves();
 }
@@ -2195,6 +2227,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
      * promotions that landed in slots about to be taken back. */
     RAD_TRY(flush_moves());
     RAD_TRY(dma_wait_on_stream());
+    if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     /* Drain quarantine too: the slots owed to the donors below come back through it (see
@@ -2210,6 +2243,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     std::vector<std::pair<size_t, int64_t>> freed;
     std::vector<int32_t> moved;
     int stuck = 0;
+    int copy_rc = RAD_OK;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         UnitState& us = unit_[(size_t)u];
         if (us.klass < 0 || us.slab_slot < 0) continue;
@@ -2224,12 +2258,21 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
             }
             const int64_t g = to < 0 ? cp.pool.take() : -1;
             if (to >= 0) {
-                dev_page_invalidate(cp.slot_ptr(to), us.bytes);
-                RAD_TRY(rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_));
+                note_write(cp.slot_ptr(to), us.bytes);
+                if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);
+                    rc < 0) {
+                    cp.slab.add_free(to);
+                    copy_rc = rc;
+                    break;
+                }
                 us.slab_slot = to;
             } else if (g >= 0) {
-                RAD_TRY(rad_memcpy_async((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
-                                         us.bytes, mover_));
+                if (const int rc = rad_memcpy_async((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
+                                                    us.bytes, mover_); rc < 0) {
+                    cp.pool.add_free(g);
+                    copy_rc = rc;
+                    break;
+                }
                 us.pool_slot = g;
                 us.slab_slot = -1;
                 us.tier = Tier::HostPinned;
@@ -2264,7 +2307,13 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     }
 
     if (!moved.empty()) {
-        RAD_TRY(rad_stream_sync(mover_));
+        if (stage_stream_) {
+            if (const int rc = rad_stream_sync(stage_stream_); rc < 0)
+                fatal("mover: staging copies did not drain during reclaim (%s)", rad_strerror(rc));
+        }
+        if (const int rc = rad_stream_sync(mover_); rc < 0)
+            fatal("mover: reclaim copies did not drain (%s); refusing to free source slots or "
+                  "publish incomplete relocations", rad_strerror(rc));
         for (int32_t u : moved) republish(u);
     }
 
@@ -2289,6 +2338,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         m.clear();
     }
     count_flex();
+    if (copy_rc < 0) return copy_rc;
     if (stuck > 0) {
         stats_.stranded += (uint64_t)stuck;
         RAD_ERR("mover: %d unit(s) that gave their host copy away found no free slot to move to; "
@@ -2311,6 +2361,7 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     if (!compute_ || !mover_) return RAD_OK;   /* nothing ever moved: the slab is as loaded */
     RAD_TRY(flush_moves());
     RAD_TRY(dma_wait_on_stream());
+    if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     RAD_TRY(rad_stream_sync(compute_));
@@ -2384,8 +2435,19 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     return RAD_OK;
 }
 
+void Mover::note_write(const void* dst, int64_t bytes) {
+    if (!dst || bytes <= 0) return;
+    dev_page_invalidate(dst, bytes);
+    if (pending_inv_.size() < 65536) pending_inv_.emplace_back(dst, bytes);
+}
+
+void Mover::flush_invalidations() {
+    for (const auto& [dst, bytes] : pending_inv_) dev_page_invalidate(dst, bytes);
+    pending_inv_.clear();
+}
+
 void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) {
-    dev_page_invalidate(dst, bytes);   /* a parked copy of that slot is stale from here */
+    note_write(dst, bytes);   /* a parked copy of that slot is stale from here */
     move_segs_.push_back(RadCopySeg{ src, dst, bytes });
     move_recs_.push_back((int32_t)rec);
 }
@@ -2549,10 +2611,13 @@ int Mover::detach_compute() {
     move_segs_.clear();
     move_recs_.clear();
     int rc = dma_wait_on_stream();
+    if (stage_stream_)
+        if (const int sr = rad_stream_sync(stage_stream_); rc >= 0) rc = sr;
     if (mover_)
         if (const int sr = rad_stream_sync(mover_); rc >= 0) rc = sr;
     if (mover_shared_) {
-        mover_ = nullptr;
+        mover_ = stage_stream_;
+        stage_stream_ = nullptr;
         mover_shared_ = false;
     }
     mover_dma_ = false;

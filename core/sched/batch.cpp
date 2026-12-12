@@ -700,16 +700,21 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step) {
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+                                  int32_t ckpt_cut) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
     in.cvec_cast = cvec_cast_;
     in.step = step;
 
@@ -743,6 +748,10 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step) {
             last_fn = d.fn_index;
             last_grp = d.conv_grp;
             last = &d;
+        }
+
+        if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
+            if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
         /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
@@ -1388,10 +1397,19 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
      * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
+    auto drain_staged_ranks = [&](size_t upto) {
+        int sync_err = RAD_OK;
+        for (size_t i = 0; i < upto; ++i) {
+            const int st = rad_stream_sync(ranks_[i].stream);
+            if (st < 0 && sync_err == RAD_OK) sync_err = st;
+        }
+        if (sync_err < 0) fatal("step staging failed without proven completion");
+    };
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
+            if (r > 0) drain_staged_ranks(r);
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return fail(st, 0, "step slab upload failed");
@@ -1399,7 +1417,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s, step); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_cut); st < 0) {
+        drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
     }
@@ -1549,6 +1568,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (const int st = rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream); st < 0) {
             RAD_ERR("step batch: could not record rank %zu's staging event", r);
             ev_free_.push_back(ev);
+            drain_staged_ranks(ranks_.size());
             return fail(st, 0, "staging event record failed");
         }
     }

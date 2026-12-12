@@ -5372,6 +5372,17 @@ TEST(a_failed_stream_ends_in_its_apis_own_failure) {
     const std::string cb = drain(c);
     CHECK(has(cb, "\"finish_reason\":\"error\""));
     CHECK(has(cb, "boom"));
+
+    /* When failure happens before any token is emitted (e.g. prefill eviction), /v1/chat/completions
+     * sends only the SSE error event without a synthetic role or finish_reason:"error" chunk. */
+    f.sched.reply.clear();
+    HttpResponse c0 = chat_post(f, R"({"stream":true,
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    const std::string c0b = drain(c0);
+    CHECK(has(c0b, "\"error\":{"));
+    CHECK(has(c0b, "boom"));
+    CHECK(!has(c0b, "\"role\":\"assistant\""));
+    CHECK(!has(c0b, "\"finish_reason\":\"error\""));
 }
 
 /* ================================================================== the functions API */
@@ -7208,6 +7219,119 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+namespace {
+/* A ModernBERT cross-encoder: a sequence classifier of one logit (arch id `modernbert`) whose
+ * conversion declared it a reranker (--set retrieval.type=rerank). `declared` false is the same
+ * checkpoint without that declaration: a classifier, and no reranker. */
+struct CrossEncInfo final : IEmbedder {
+    const char* keys[2] = {"architectures", "retrieval.type"};
+    const char* values[2] = {"ModernBertForSequenceClassification", "rerank"};
+    RadModelMeta meta{};
+    int64_t width = 1;
+    explicit CrossEncInfo(bool declared = true) {
+        meta.arch_id = "modernbert";
+        meta.n_kv = declared ? 2 : 1;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 8192;
+    }
+    int64_t dim() const override { return width; }
+    int64_t max_input() const override { return 8192; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(a_modernbert_cross_encoder_reranks_bos_query_eos_document_eos) {
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    const auto caps = json::parse(f.get("/server_info").body)["capabilities"];
+    CHECK(caps["rerank"].get<bool>());
+    CHECK(!caps["embedding"].get<bool>());
+    CHECK(!caps.contains("classify"));
+    f.sched.embedding = {-2.75f};
+    auto r = f.post("/v1/rerank", R"({"query":"q","documents":["a","bb"]})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    /* The pair the scheduler must see: <bos> query <eos> document <eos> with parse_special=false. */
+    const auto pair = [&](const std::string& doc) {
+        std::vector<int32_t> t = f.tok.encode("q", true, false);
+        const std::vector<int32_t> d = f.tok.encode(doc, false, false);
+        t.insert(t.end(), d.begin(), d.end());
+        t.push_back(f.tok.eos());
+        return t;
+    };
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        REQUIRE_EQ(f.sched.prompts.size(), (size_t)2);
+        CHECK(f.sched.prompts[0] == pair("a"));
+        CHECK(f.sched.prompts[1] == pair("bb"));
+    }
+    const auto b = json::parse(r.body);
+    REQUIRE_EQ(b["results"].size(), (size_t)2);
+    CHECK_EQ(b["results"][0]["index"].get<int>(), 0);
+    CHECK_EQ(b["results"][1]["index"].get<int>(), 1);
+    CHECK_NEAR(b["results"][0]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_NEAR(b["results"][1]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(b["usage"]["total_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
+    CrossEncInfo undeclared{false};
+    Fixture u(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &undeclared;
+        o.max_ctx = 32768;
+    }});
+    CHECK(!json::parse(u.get("/server_info").body)["capabilities"].contains("rerank"));
+    const auto refused = u.post("/v1/rerank", R"({"query":"q","documents":["d"]})");
+    CHECK_EQ(refused.status, 501);
+    CHECK(json::parse(refused.body)["error"]["message"].get<std::string>().find(
+              "rerank requires a reranking model") != std::string::npos);
+    CHECK(u.sched.submitted.empty());
+
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    for (const std::string& body :
+         {R"({"query":"q","documents":[1]})",
+          R"({"query":"q","documents":[{"content":[{"type":"text","text":"d"}]}]})"}) {
+        const auto r = f.post("/rerank", body);
+        CHECK_EQ(r.status, 400);
+        CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("documents") !=
+              std::string::npos);
+    }
+    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"],"use_activation":true})").status,
+             400);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_cross_encoder_without_an_eos_token_is_refused_by_name) {
+    struct NoEos final : FakeTokenizer {
+        int32_t eos() const override { return -1; }
+    } tok;
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        d.tok = &tok;
+        o.max_ctx = 32768;
+    }});
+    const auto r = f.post("/rerank", R"({"query":"q","documents":["a"]})");
+    CHECK_EQ(r.status, 501);
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("EOS") != std::string::npos);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
 /* ================================================================== /classify */
 
 namespace {
@@ -8015,6 +8139,168 @@ TEST(admin_prefix_cache_save) {
         q.peer = "192.0.2.10";
         const HttpResponse r = f.srv->router().dispatch(q);
         CHECK_EQ(r.status, 403);
+    }
+}
+
+TEST(adversarial_anthropic_citations_flat_tool_depth_tokenize_and_penalty_bounds) {
+    Fixture f;
+    /* Anthropic document citations.enabled with non-boolean must be HTTP 400, never 500. */
+    {
+        const HttpResponse r = f.post(
+            "/v1/messages",
+            R"({"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","citations":{"enabled":"true"},"source":{"type":"text","media_type":"text/plain","data":"hi"}}]}]})");
+        CHECK_EQ(r.status, 400);
+    }
+    /* Deeply nested JSON string in flat tool_calls[].arguments and /tokenize must be HTTP 400. */
+    {
+        const std::string deep = std::string(kJsonMaxDepth + 50, '[') + std::string(kJsonMaxDepth + 50, ']');
+        const json body = {
+            { "messages", json::array({
+                json{ { "role", "assistant" }, { "content", "" },
+                      { "tool_calls", json::array({
+                          json{ { "id", "c1" }, { "name", "f" }, { "arguments", deep } }
+                      }) } },
+                json{ { "role", "user" }, { "content", "hi" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Out-of-range penalty values that would overflow float32 to +Inf/0 must be HTTP 400. */
+    {
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e39})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e-40})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"dry_multiplier":1e39})")
+                     .status,
+                 400);
+    }
+}
+
+TEST(audit22_batch_limits_sse_usage_and_linear_escape) {
+    /* 1. Streaming /v1/responses with usage.include=true must not append a stray OpenAI chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/v1/responses",
+            R"({"model":"test-model","input":"hi","stream":true,"usage":{"include":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("event: response.completed") != std::string::npos);
+        CHECK(body.find("chat.completion.chunk") == std::string::npos);
+        CHECK(body.find("[DONE]") == std::string::npos);
+    }
+    /* 2. Streaming /completion (LlamaNative) must not append an OpenAI text_completion usage chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/completion",
+            R"({"prompt":"hi","stream":true,"stream_options":{"include_usage":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("text_completion") == std::string::npos);
+    }
+    /* 3. Pre-admission batch limit rejects oversized /v1/completions batches with HTTP 400. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.queue_depth = 4; } });
+        json batch = json::array();
+        for (int i = 0; i < 8; ++i) batch.push_back("hi");
+        const HttpResponse r = f.post("/v1/completions", json{ { "prompt", batch } }.dump());
+        CHECK_EQ(r.status, 400);
+    }
+    /* 4. Linear replace_all handles large repeated matches without quadratic blowup. */
+    {
+        std::string s;
+        s.reserve(50000 * 6);
+        for (int i = 0; i < 50000; ++i) s += "[MASK]";
+        const std::string out = replace_all(s, "[MASK]", " ");
+        CHECK_EQ(out.size(), (size_t)50000);
+        CHECK(out.find('[') == std::string::npos);
+    }
+}
+
+TEST(audit24_reserved_chat_template_kwargs_rejected) {
+    Fixture f;
+    for (const char* key : { "messages", "tools", "bos_token", "eos_token",
+                             "strftime_now", "raise_exception" }) {
+        json body = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { key, "override" } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Non-reserved chat_template_kwargs remain accepted. */
+    {
+        json ok = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { "custom_flag", true } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", ok.dump()).status, 200);
+        CHECK_EQ(f.post("/tokenize", ok.dump()).status, 200);
+    }
+}
+
+TEST(audit25_sink_wait_done_does_not_spin_after_cancel) {
+    Sink sink(16);
+    sink.request_cancel();
+    /* wait() returns immediately on cancel_, whereas wait_done() must actually sleep until
+     * finish() is called (or timeout expires) so cancelled prefill handoff never busy-spins. */
+    CHECK(sink.wait(50));
+    const uint64_t t0 = rad_mono_ns();
+    CHECK(!sink.wait_done(40));
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(dt_ms >= 20ull);
+
+    std::thread finisher([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        sink.finish(Finish::Cancelled);
+    });
+    CHECK(sink.wait_done(500));
+    CHECK(sink.done());
+    finisher.join();
+}
+
+TEST(assistant_message_accepts_null_or_omitted_content) {
+    Fixture f;
+    /* Assistant turn with null content (e.g. replayed reasoning-only turn without tool_calls). */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "content", nullptr }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* Assistant turn with omitted content and no tool_calls. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* User message with null content is still rejected. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", nullptr } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
     }
 }
 

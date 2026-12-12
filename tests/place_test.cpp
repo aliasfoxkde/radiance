@@ -592,6 +592,18 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     const int64_t fsv = file_stage_vram(wf);
     CHECK(fsv >= p.file_stage_vram);
     CHECK(fsv < expert_vram_floor(wf, 0));
+    CHECK_EQ(wf.experts_no_file, (int64_t)0);
+    CHECK_EQ(expert_vram_floor_disk(wf, 0), fsv);
+    /* Non-file-direct experts (e.g. relayout-free codebook/sharded weights) cannot spill to the
+     * file tier, so expert_vram_floor_disk preserves the VRAM floor they need above host_room. */
+    {
+        WeightFootprint nf = wf;
+        nf.experts_no_file = nf.experts;
+        CHECK_EQ(expert_vram_floor_disk(nf, 0), expert_vram_floor(nf, 0));
+        const int64_t half_host = nf.experts / 2;
+        CHECK_EQ(expert_vram_floor_disk(nf, half_host), expert_vram_floor(nf, half_host));
+        CHECK(expert_vram_floor_disk(nf, half_host) > fsv);
+    }
     Config c_min = c;
     c_min.vram_weights_mib = (wf.statics + fsv + MiB - 1) / MiB;
     Plan p_min;
@@ -2039,12 +2051,12 @@ TEST(a_mover_destroyed_with_queued_moves_drops_them_without_copying) {
     CHECK_OK(h.init(hf.plan, hp));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
+    ComputeWork work;
     {
         Mover m;
         MoverConfig mc;
         CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
         CHECK_OK(m.bind_compute_stream(compute, 0));
-        ComputeWork work;
         const int32_t ids[4] = {4, 5, 6, 7};
         const int32_t counts[4] = {10, 10, 10, 10};
         bool queued = false;
@@ -3537,7 +3549,8 @@ TEST(a_mapped_unit_that_cannot_be_read_in_place_is_counted_once) {
     cfg.vram_weights_mib = 8;
     Plan plan;
     PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
-    (void)Planner(in).plan(&plan);
+    CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+    CHECK(!plan.fits());
     CHECK(plan.weight[a].tier == Tier::Mapped);
     REQUIRE_EQ(plan.unfit.size(), (size_t)1);
     CHECK_EQ(plan.unfit[0].count, 1ll);
@@ -3627,6 +3640,18 @@ TEST(the_placement_flags_find_their_tables_by_what_reads_them) {
     CHECK(!is_embedding_table(f.prog, 4));                 /* the head */
     CHECK(is_ngram_table(f.prog, 5));
     CHECK(!is_ngram_table(f.prog, 1));
+
+    /* A GGML-coded table has its own gather, and moves with the others. */
+    Fixture g;
+    const rad_weight e = g.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("embed_lookup_ggml", {e}, false);
+    const rad_weight h = g.weight("output.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("logits_gemm", {h}, false);
+    CHECK(is_embedding_table(g.prog, e));
+    CHECK(!is_embedding_table(g.prog, h));
+    weight_footprint(g.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB);
+    CHECK_EQ(fp.hosted, 1 * MiB);
 
     /* A head tied to the table: one weight read by both the lookup and the logits GEMM. */
     Fixture t;
@@ -4285,12 +4310,12 @@ struct TwoLayers {
     Fixture f;
     Plan plan;
     HeatEngine h;
-    int build(int res0, int res1) {
+    int build(int res0, int res1, HeatParams hp = HeatParams{}) {
         build_moe_grid(f, 2, 8, 1 * MiB);
         Config c = make_config("expert_tiered", 12, 64);
         PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
         RAD_TRY(Planner(in).plan(&plan));
-        RAD_TRY(h.init(plan, HeatParams{}));
+        RAD_TRY(h.init(plan, hp));
         /* Residency as asked: the first `res` experts of each layer. */
         for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
             const MoveUnit& mu = plan.units[(size_t)u];
@@ -5315,10 +5340,8 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
     }
     {
         DirectFile probe;
-        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
-            return;
-        }
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0)
+            SKIP("the working directory has no O_DIRECT");
     }
 
     Config c = base_config();
@@ -5820,6 +5843,83 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
     REQUIRE(!sw.empty());
     CHECK_EQ(sw[0].promote, s.promote);
     CHECK_EQ(sw[0].demote, s.demote);
+}
+
+TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
+    /* Both layers start at 4 residents (mean 4.0, floor_frac 0.50 -> floor 2).
+     * Even with moves_per_step=8 and all 4 residents of layer 0 at heat 0.0 against 4 hot off-device
+     * units in layer 1, step() must demote at most 2 from layer 0 (leaving 2 >= floor), and a
+     * second step() while those 2 are still busy/in-flight must demote 0 more from layer 0. */
+    TwoLayers t;
+    HeatParams hp;
+    hp.layer_floor_frac = 0.50f;
+    hp.moves_per_step = 8;
+    REQUIRE_EQ(t.build(4, 4, hp), RAD_OK);
+    for (int e = 0; e < 4; ++e) {
+        t.heat(0, e, 0.0f);
+        t.heat(1, e, 10.0f);
+        t.heat(1, 4 + e, 10.0f);
+    }
+    std::vector<Swap> sw1;
+    CHECK_OK(t.h.step(&sw1));
+    CHECK_EQ(sw1.size(), (size_t)2);
+    std::vector<Swap> sw2;
+    CHECK_OK(t.h.step(&sw2));
+    CHECK_EQ(sw2.size(), (size_t)0);
+}
+
+TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
+    /* A widened host-only weight pinned to Tier::Mapped cannot be read in place from the container.
+     * Even under expert_tiered (whose two-pass fill resets its own spill misfits), pin_mapped's
+     * unfit entry must be preserved and Planner::plan() must fail with RAD_E_UNSUPPORTED rather
+     * than returning RAD_OK and failing later in the loader. */
+    {
+        Fixture f;
+        const rad_weight hc_norm = f.weight("blk.0.ffn_hc_norm.weight", 1 * MiB,
+                                            RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.prog.weights[hc_norm].widen = true;
+        f.host_op("hc_write_read", { hc_norm });
+        for (int e = 0; e < 4; ++e) {
+            const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 2 * MiB,
+                                           RAD_ACCESS_CONDITIONAL, 0, e);
+            f.op("moe", { ew }, /*host_kernel=*/false);
+        }
+
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 16;
+        cfg.host_pool_mib = 16;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(plan.weight[hc_norm].tier == Tier::Mapped);
+        REQUIRE_EQ(plan.unfit.size(), (size_t)1);
+        CHECK(has(plan.unfit[0].what, "blk.*.ffn_hc_norm.weight"));
+    }
+
+    /* An op mixing a mapped host-only weight with a device weight also fails plan() with
+     * RAD_E_UNSUPPORTED (via enforce_op_site_agreement's note). */
+    {
+        Fixture f;
+        const rad_weight mapped = f.weight("blk.0.mapped.weight", 1 * MiB,
+                                           RAD_ACCESS_PER_TOKEN, -1, -1);
+        const rad_weight dev = f.weight("blk.0.dev.weight", 1 * MiB,
+                                        RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.host_op("host_only", { mapped });
+        f.op("mixed", { mapped, dev }, /*host_kernel=*/false);
+
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.vram_weights_mib = 8;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = Planner(in).plan(&plan); });
+        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(has(err, "mixes a mapped weight"));
+    }
 }
 
 RAD_TEST_MAIN()

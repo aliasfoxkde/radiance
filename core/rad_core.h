@@ -523,10 +523,13 @@ public:
     RadImageFilterDecl filter{};
     std::string        filt_name;
     bool is_image_filter() const { return filter.scale != 0; }
-    /* Driven by passes, not token steps: any generator, and the image filter. */
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator() || is_image_filter();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -578,9 +581,10 @@ public:
     /* The device misses a request can hit, in `misses` order: device bands no kernel serves and no
      * host kernel stands in for. On the host backend a host kernel for the band stands in, since
      * every op without a device row runs on the host (Ctx::bind_ops). On a card it stands in only
-     * for an op with weights, because the planner moves an op to the host by placing its weights
-     * there; attention over a VRAM cache is the case that matters. Shared by the engine's startup
-     * refusal and the tools that count holes. */
+     * for an op with weights and no buffer in the card's arena, because the planner moves an op
+     * to the host by placing its weights there and a host kernel cannot read VRAM; attention over
+     * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
+     * Shared by the engine's startup refusal and the tools that count holes. */
     std::vector<const Miss*> device_holes(bool host_backend) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the
@@ -763,6 +767,11 @@ struct SamplingParams {
     struct GrammarTrigger { int type = 0; std::string value; };
     bool                        grammar_lazy = false;
     std::vector<GrammarTrigger> grammar_triggers;
+    /* A lazy grammar does not see the reply while its reasoning block (`reasoning`) is open, so a
+     * trigger word written while thinking (a call quoted in the reasoning) arms nothing, as in
+     * llama.cpp's sampler. Set by the server for a reply format that holds a call opener in an
+     * open block until the block's fate is known (ReplyParser::holds_calls_in_reasoning). */
+    bool                        grammar_after_reasoning = false;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
      * turn, generation prompt included, but those bytes are in the prompt rather than in what is
@@ -833,6 +842,12 @@ struct Request {
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     std::shared_ptr<void> cvec_hold2;
+    /* Per-request reasoning_effort (e.g. "low", "medium", "high") for think_exit_by_effort;
+     * empty falls back to server-global Config::reasoning_effort. */
+    std::string          reasoning_effort;
+    /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
+     * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
+    bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -869,6 +884,7 @@ struct Request {
      * sequence's own history, not drawn from the head's law. The coupled sampler binds no state to
      * its rows, whatever stale states the head's own draft for the same positions left. */
     bool                 draft_suffix = false;
+    bool                 draft_ngram  = false;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by
@@ -1207,6 +1223,10 @@ struct Config {
     /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
      * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
     std::string checkpoint_io = "direct";
+    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
+     * requests when the background writer is busy. */
+    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1344,9 +1364,9 @@ struct Config {
     bool        draft_coupling = false;
     /* --draft-verify token|block|traversal: how a coupled draft chain is verified. token (default):
      * each row's maximal coupling (above). block: Block Verification (arXiv 2403.10444,
-     * abi/rad_mtp_block.h), the chain's drafts accepted jointly; the same output law, at least as
+     * abi/rad_spechub.h), the chain's drafts accepted jointly; the same output law, at least as
      * many accepted tokens. block switches --draft-coupling on (the drafting half is shared).
-     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_mtp_traversal.h) walks the
+     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_spechub.h) walks the
      * chain from its last draft back to its first; the same output law, never fewer accepted
      * tokens than token-wise, and it needs --draft-coupling on. */
     bool        draft_verify_block = false;
@@ -1583,12 +1603,27 @@ struct Config {
                max_source_pixels || image_tokens;
     }
 
+    /* ---------------- FILES IN A CHAT MESSAGE ----------------
+     * See DocOptions (server/documents.h). Off by default: a file part is refused. */
+    bool        documents = false;
+    std::string document_layers = "both";    /* both | image | text */
+    std::string document_text_order = "layout";   /* layout | stream */
+    int64_t     document_max_pages = 100;
+    int64_t     document_max_mib = 50;
+    int32_t     document_page_tokens = 1568;
+    int32_t     document_timeout_s = 60;
+    int64_t     document_cache_mib = 512;
+
     /* An operator-supplied generation_config.json, overriding the search described above. */
     std::string generation_config;
     /* --override-chat-template: a Jinja file replacing the template the container (or checkpoint
      * directory) carries, for chat rendering and for the reply format derived from it (reasoning
      * markers, tool calls). Empty serves the container's. */
     std::string override_chat_template;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
+     * voice from it (server/audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

@@ -19,12 +19,13 @@
 #include "cvec.h"
 #include "http.h"
 #include "iface.h"
-#include "laya.h"
-#include "readout.h"
-#include "mica.h"
+#include "adapters/laya.h"
+#include "adapters/readout.h"
+#include "adapters/mica.h"
 #include "liveview.h"
 #include "metrics.h"
 #include "oai.h"
+#include "documents.h"
 #include "sink.h"
 
 #include <atomic>
@@ -38,6 +39,16 @@
 
 namespace rad {
 namespace server {
+
+/* A speech response's pieces (audio_gen.cpp): a long input cut where the model asks, each piece
+ * its own generation, one after the other. */
+struct SpeechPlan;
+/* A clip to use as a request's reference without decoding a file: samples mono at the model's
+ * reference rate, and what they say. */
+struct SpeechRef {
+    std::vector<float> samples;
+    std::string        text;
+};
 
 struct Deps {
     IScheduler*       sched   = nullptr;   /* required */
@@ -57,6 +68,7 @@ struct Deps {
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
+    IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
@@ -147,6 +159,8 @@ struct ServerOptions {
     /* An audio generator (rad_declare_audio_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/audio/speech. */
     bool        audio_model = false;
+    /* --voice-dir: the voice library of a model that clones a voice (audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
     /* A video generator (rad_declare_video_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
@@ -162,7 +176,8 @@ struct ServerOptions {
     /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
      * (systemone.h), "clef" serves it through the head on the card (clef.h), "laya" through the
      * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h),
-     * "readout" through a readout plugin's 255 values (readout.h); empty answers it 501. Never
+     * "readout" through a readout plugin's 255 values (readout.h), "hsdecide" through
+     * hs-decide-1-flash's one prompt read at each colon (hsdecide.h); empty answers it 501. Never
      * inferred from a name. */
     std::string decision_type;
     /* clef: the head's learned scalars from the container header (decision.clef.*, written by
@@ -177,6 +192,9 @@ struct ServerOptions {
     /* readout: the template, temperature and answer codes from the container header
      * (decision.readout.*, written by rad-convert from decision_config.json). */
     ReadoutSettings readout;
+    /* hsdecide: the release's request limit, from the container header
+     * (decision.hsdecide.max_request_tokens, written by rad-convert from decision.json). */
+    int64_t     hsdecide_max_request_tokens = 131072;
     /* The most words one request may hand the plugin (Program::plugin_words). */
     int64_t     plugin_words = 0;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
@@ -227,6 +245,8 @@ struct ServerOptions {
     bool        allow_image = false;
     bool        allow_video = false;
     bool        allow_audio = false;
+    /* --documents and its settings: files in a chat message (documents.h). */
+    DocOptions  docs;
 
     /* What /server_info and /version report about the engine. `engine_info` is a JSON object as
      * text, spliced in verbatim under "engine": the server knows nothing of the device layer,
@@ -264,10 +284,10 @@ struct ServerOptions {
     std::string control_vector_variant;
     /* A generator's adapters (Engine::gen_lora_acquire): the images and videos endpoints' `loras`
      * and <lora:...> tags get a slot holding that combination, a hold on it and a note on what was
-     * left out; `gen_lora_names` is GET /v1/loras. Unset without adapters. */
+     * left out; `gen_loras` (name to file) is GET /v1/loras. Unset without adapters. */
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
-    std::function<std::vector<std::string>()> gen_lora_names;
+    std::function<std::map<std::string, std::string>()> gen_loras;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
     std::string api_key;
@@ -353,6 +373,10 @@ public:
     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
 
     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
+    /* Whether this server holds the video or shape job `id`, for the front asking without a
+     * model: a server that does not would refuse the request and log it. */
+    bool holds_video(const std::string& id);
+    bool holds_shape(const std::string& uid);
     /* What this model does, as /server_info reports it, in JSON. */
     std::string capabilities_json() const;
     /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */
@@ -398,6 +422,7 @@ private:
     HttpResponse handle_laya(const HttpRequest& req);
     HttpResponse handle_readout(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
+    HttpResponse handle_hsdecide(const HttpRequest& req);
     std::optional<HttpResponse> run_scoring_requests(
         const HttpRequest& req, std::vector<Request>& rqs, const std::vector<std::string>& names,
         bool two_stage, const std::function<void(const std::vector<Generation>&)>& extract = nullptr);
@@ -437,12 +462,23 @@ private:
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
+    /* GET /v1/audio/voices: the voice library's names. */
+    HttpResponse handle_voices(const HttpRequest& req);
+    /* The library's clip a request's `voice` names, for a model that clones a voice and a request
+     * without references of its own; empty when it names none. */
+    std::string library_voice(const json& body) const;
     /* The audio a speech request describes, `text` its input, as the generator's request; -1 with
-     * `err` naming the field. Shared by the route and the realtime session. */
+     * `err` naming the field. Shared by the route and the realtime session. `held`, for a request
+     * without references of its own: the clip it takes as its one reference. */
     int speech_request(const json& body, const std::string& text,
-                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err);
-    HttpResponse stream_speech(std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
-                               int64_t n_tok, uint64_t seed, bool sse, bool wav);
+                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
+                       const SpeechRef* held = nullptr);
+    /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
+     * generator's refusal (< 0, with *why). */
+    int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
+    HttpResponse stream_speech(std::shared_ptr<SpeechPlan> plan,
+                               std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
+                               uint64_t seed, bool sse, bool wav);
 
     /* ------------------------------------------------------------------ videos.cpp
      * OpenAI's video jobs: created by POST, made in the background, polled and downloaded. */
@@ -453,6 +489,9 @@ private:
     HttpResponse handle_video_content(const HttpRequest& req);
     /* A job's thread: the ticket's events into progress and an MP4 file. */
     void video_work(std::shared_ptr<VideoJob> j);
+    HttpResponse handle_restoration_video(const HttpRequest& req);
+    void restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, int fps_den,
+                                std::shared_ptr<mm::AacTrack> audio);
     /* Drops expired and surplus finished jobs; under videos_m_. */
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */
@@ -591,6 +630,7 @@ private:
     Deps           deps_;
     ServerOptions  opt_;
     OaiLimits      lim_;
+    std::unique_ptr<DocReader> docs_;   /* with --documents; odeps_.docs */
     OaiDeps        odeps_;
     Router         router_;
     Metrics        metrics_;
@@ -610,6 +650,11 @@ private:
     HttpResponse handle_image_generate(const HttpRequest& q) { return handle_images(q, false); }
     HttpResponse handle_image_edit(const HttpRequest& q) { return handle_images(q, true); }
     int64_t              queue_depth_ = 0;
+    /* hs-decide-1-flash's 255 answer codes (server/hsdecide.h), tokenised once against this
+     * container's tokenizer, and what that tokenising returned. */
+    std::once_flag         hsdecide_once_;
+    std::vector<std::string> hsdecide_codes_;
+    int                    hsdecide_codes_rc_ = RAD_OK;
     std::atomic<int64_t> realtime_sessions_{0};
     std::atomic<int64_t> speech_sessions_{0};
     std::atomic<bool>    stopping_{false};

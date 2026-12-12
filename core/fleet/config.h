@@ -82,8 +82,12 @@ struct ModelEntry {
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
     int64_t                  ttl_ms   = 0;     /* idle time before parking; 0 = never */
+    std::string              capabilities;  /* cold model card, encoded as JSON */
     FlexSpec                 flex;
     ParkSpec                 park;
+    /* `metadata:`, a JSON object as text, or empty: the operator's own notes on the model, which
+     * its /v1/models card carries unchanged. Nothing in the process reads them. */
+    std::string              metadata;
 
     bool preloads(size_t n_models) const {
         return pin || preload == Preload::Yes ||
@@ -105,10 +109,8 @@ struct Group {
 };
 
 /* A virtual model id (docs/MULTIMODEL.md 8.5): a `models:` entry with `pool:` and no `model:`
- * file. It configures no engine -- requests that name it route to whichever pooled model is
- * resident, in pool order (the least busy with `balance: true`), and ask the first one failure is not holding to load when none is. The
- * Front routes it (server/front.h add with members); the scheduler never loads, parks or evicts
- * it. */
+ * file. It configures no engine -- the Front routes requests that name it among the pooled
+ * models (server/front.h add with members); the scheduler never loads, parks or evicts it. */
 struct VirtualEntry {
     std::string              name;
     std::vector<std::string> aliases;
@@ -116,6 +118,8 @@ struct VirtualEntry {
     /* balance: true -- resident members share requests, the least busy answering (the front on a
      * tie); false keeps the preference order for resident members too. */
     bool                     balance = false;
+    int64_t                  spill = 0; /* pool-spill: 0 never spills */
+    std::string              metadata; /* as ModelEntry::metadata */
 };
 
 struct FleetConfig {
@@ -125,6 +129,9 @@ struct FleetConfig {
      * stands. */
     Log  log = Log::Info;
     bool log_set = false;
+    /* server.capabilities-cache: a file keeping each model's capabilities from its last open
+     * (fleet/caps_cache.h); empty keeps none. */
+    std::string capabilities_cache;
 
     /* cards: empty means every card. */
     std::vector<int> cards;

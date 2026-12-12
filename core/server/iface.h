@@ -5,7 +5,7 @@
  * fake scheduler in-process (cancellation and the streaming wire format, with no port or model).
  *
  * The cost is one virtual call per operation, on the admission path and the HTTP thread, never
- * inside rad_arch_step or per token on the step path. adapters.h binds the concrete types
+ * inside rad_arch_step or per token on the step path. bridges.h binds the concrete types
  * (rad::Scheduler, rad::Tokenizer, ...) to these.
  */
 #pragma once
@@ -24,8 +24,8 @@ struct RadModelMeta;
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
                 struct ShapeRequest; struct ShapeGenInfo;
-                struct FilterRequest; struct FilterInfo; }
-namespace mm { struct Frame; struct Item; }
+                struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
+namespace mm { struct Frame; struct Item; struct AacTrack; }
 namespace server {
 
 /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
@@ -340,6 +340,8 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Split Inkling 2 <__media__> blocks only when the request carries media. */
+    bool        split_media = true;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -377,6 +379,10 @@ struct ChatRender {
      * <|message_model|>); empty for none. */
     std::string think_frame;
     bool        think_starts_open = false;
+    /* The parser holds a call opener written in an open reasoning block until the block closes
+     * or the reply ends (ReplyParser::holds_calls_in_reasoning), so a lazy call grammar must not
+     * see the reasoning either (SamplingParams::grammar_after_reasoning). */
+    bool        grammar_after_reasoning = false;
 };
 
 class IChatTemplate {
@@ -645,6 +651,9 @@ struct ImageGenInfo {
                 drop_prefix_edit, tmpl_transparent;
     int64_t latent_scale = 16, size_multiple = 32, pixel_channels = 4, max_tokens = 0;
     int64_t max_refs = 0, ref_area = 0, vit_ref_area = 0, default_width = 0, default_height = 0;
+    /* A reference picture's sides are cut to multiples of this (RadGeneratorDecl::ref_latent_scale
+     * when the model reads references as coarser tokens; size_multiple otherwise). */
+    int64_t ref_multiple = 0;
     int64_t default_steps = 0, max_lanes = 1, max_cond_tokens = 0;
     /* The model samples on a schedule of its own and takes no step count (a distilled model). */
     bool    fixed_schedule = false;
@@ -684,6 +693,10 @@ struct ImageGenInfo {
 
     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+    /* The guidance scale that turns guidance off, in the card's terms. */
+    double cfg_off() const { return cfg_original ? 0.0 : 1.0; }
+    /* The most steps a request may name. */
+    static constexpr int64_t max_steps = 200;
 };
 
 class IImageGen {
@@ -728,6 +741,9 @@ struct AudioGenInfo {
     std::string tmpl_ref_instruct, neg_tmpl_ref;
     int64_t ref_rate = 0, ref_hop = 0, ref_max_samples = 0;
     int32_t ref_max = 0;
+    bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
+    /* RadAudioGenDecl::split_words: the most words a piece of a long input, 0 for none. */
+    int64_t split_words = 0;
 };
 
 class IAudioGen {
@@ -823,6 +839,17 @@ public:
     virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+};
+
+/* A restoration model's clips (core/gen/restoration_driver.h), beside the image filter its
+ * pictures go through: its declared tile and clip geometry, and its queue of one clip. The server
+ * decodes the clip, queues it, and encodes the frames the ticket hands back. */
+class IRestorationGen {
+public:
+    virtual ~IRestorationGen() = default;
+    virtual const RadRestorationDecl& info() const = 0;
+    /* Queue a clip; refused at once, with `why`, when it cannot run. */
+    virtual int submit(gen::ClipRestorationRequest r, std::string* why) = 0;
 };
 
 }  /* namespace server */
