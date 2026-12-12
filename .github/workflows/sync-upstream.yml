@@ -39,6 +39,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Configure git identity
+        # The runner has no global user.name/user.email, so any commit
+        # created here fails with "fatal: empty ident name ... not allowed".
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Fetch upstream from Codeberg
         run: |
           git remote add upstream https://codeberg.org/StillDeadcode/radiance.git 2>/dev/null \
@@ -59,11 +66,18 @@ jobs:
             if ! git merge --no-edit upstream/main \
                  -m "chore(sync): merge upstream/main from Codeberg"; then
               conflicts="$(git diff --name-only --diff-filter=U)"
-              if [ "$conflicts" = "README.md" ]; then
+              if [ -n "$conflicts" ] && [ "$conflicts" = "README.md" ]; then
                 echo "README.md conflicted; taking upstream's README."
                 git checkout --theirs README.md
                 git add README.md
                 git commit --no-edit
+              elif [ -z "$conflicts" ]; then
+                # The merge failed without leaving conflicts (e.g. a bad
+                # identity or an unrelated-history rejection). Report the
+                # real reason instead of claiming a conflict.
+                echo "merge failed without conflicts; aborting." >&2
+                git merge --abort || true
+                exit 1
               else
                 echo "merge conflict in: $conflicts" >&2
                 git merge --abort || true

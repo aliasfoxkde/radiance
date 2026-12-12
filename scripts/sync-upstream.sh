@@ -29,6 +29,13 @@ done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# A merge creates a commit, which needs an identity. Fail loudly rather than
+# mid-merge if none is configured.
+if ! git config user.email >/dev/null && ! git config --global user.email >/dev/null; then
+  echo "no git identity configured; set user.name and user.email" >&2
+  exit 1
+fi
+
 if git remote get-url upstream >/dev/null 2>&1; then
   git remote set-url upstream "$UPSTREAM_URL"
 else
